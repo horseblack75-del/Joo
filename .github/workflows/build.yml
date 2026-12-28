@@ -1,0 +1,276 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Prepare project
+        run: |
+          mkdir www
+          cp "$(ls *.html | head -n 1)" www/index.html
+          npm init -y
+          npm i @capacitor/core@7 @capacitor/android@7 @capacitor/filesystem@7
+          npm i -D @capacitor/cli@7
+          echo '{"appId":"com.youssef.duroos","appName":"دروس وعبر","webDir":"www","plugins":{"CapacitorHttp":{"enabled":true}}}' > capacitor.config.json
+          npx cap add android
+      - name: App icon
+        run: |
+          python3 - <<'PY'
+          import re, base64, glob, shutil
+          html = open('www/index.html', encoding='utf-8').read()
+          m = re.search(r'rel="icon"[^>]*base64,([A-Za-z0-9+/=]+)', html)
+          if m:
+              res = 'android/app/src/main/res'
+              shutil.rmtree(res + '/mipmap-anydpi-v26', ignore_errors=True)
+              for d in glob.glob(res + '/mipmap-*'):
+                  for n in ('ic_launcher.png', 'ic_launcher_round.png'):
+                      open(d + '/' + n, 'wb').write(base64.b64decode(m.group(1)))
+          PY
+      - name: Native fixes
+        run: |
+          cat >> www/index.html <<'JS'
+
+          <script>
+          (function(){
+           const H=window.Capacitor&&Capacitor.Plugins&&Capacitor.Plugins.CapacitorHttp;
+           if(!NAT||!H)return;
+           const old=get;
+           get=async function(u,ok,opt){
+            let why;
+            try{
+             const r=await H.get({url:u,responseType:'text',connectTimeout:15000,readTimeout:20000,
+               headers:{'User-Agent':'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36'}});
+             const h=typeof r.data==='string'?r.data:JSON.stringify(r.data);
+             if(r.status<400&&(!ok||ok(h)))return h;
+             why='HTTP '+r.status;
+            }catch(e){why=(e&&e.message)||String(e)}
+            const res=await old(u,ok,opt);
+            if(res===null)GERR.unshift('أندرويد: '+why);
+            return res;
+           };
+          })();
+          (function(){
+           const A=window.Android;
+           if(!NAT||!A||!A.vlcUrl)return;
+           const b64=b=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]||'');r.onerror=no;r.readAsDataURL(b)});
+           vlcGo=async function(u,t,k){
+            if(hasBlob(k)){
+             try{const rec=await dbGet(k);
+              if(rec&&rec.blob){const bl=rec.blob,ty=bl.type||'audio/mpeg',ex=/ogg|opus/.test(ty)?'ogg':/mp4|m4a|aac/.test(ty)?'m4a':/wav/.test(ty)?'wav':/flac/.test(ty)?'flac':'mp3';
+               toast('بيتجهز لـ VLC…',2000);
+               A.vlcStart('lesson.'+ex);
+               for(let i=0;i<bl.size;i+=786432)A.vlcChunk(await b64(bl.slice(i,i+786432)));
+               au.pause();A.vlcOpen(ty,t||'');return}
+             }catch(e){toast('فتح الملف المحفوظ فشل',4000)}
+            }
+            if(u&&/^https?:\/\//i.test(u)){au.pause();A.vlcUrl(u,t||'')}
+            else toast('مفيش رابط أو ملف محفوظ للمقطع ده',4000);
+           };
+          })();
+          </script>
+          JS
+          D=android/app/src/main/java/com/youssef/duroos
+          cat > $D/MainActivity.java <<'J'
+          package com.youssef.duroos;
+
+          import android.os.*;
+          import android.webkit.*;
+          import android.content.Intent;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            static MainActivity me;
+
+            @Override
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              me = this;
+              WebView w = getBridge().getWebView();
+              w.getSettings().setMediaPlaybackRequiresUserGesture(false);
+              w.addJavascriptInterface(this, "Android");
+              w.reload();
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            static void cmd(String c) {
+              if (me != null) me.runOnUiThread(() ->
+                me.getBridge().getWebView().evaluateJavascript("window.nativeCmd&&nativeCmd('" + c + "')", null));
+            }
+
+            @JavascriptInterface
+            public void media(String title, String by, boolean playing, long pos, long dur) {
+              runOnUiThread(() -> {
+                MediaService.title = title; MediaService.by = by; MediaService.playing = playing;
+                MediaService.pos = pos; MediaService.dur = dur;
+                try {
+                  if (MediaService.me != null) MediaService.me.show();
+                  else if (playing) {
+                    Intent i = new Intent(this, MediaService.class);
+                    if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+                  }
+                } catch (Exception e) { android.util.Log.e("duroos", "media", e); }
+              });
+            }
+
+            @JavascriptInterface
+            public void stop() { runOnUiThread(() -> stopService(new Intent(this, MediaService.class))); }
+
+            @JavascriptInterface
+            public void exit() { runOnUiThread(() -> { stop(); finishAndRemoveTask(); }); }
+
+          java.io.File vf;
+
+          @JavascriptInterface
+          public void vlcStart(String name) {
+            vf = new java.io.File(getCacheDir(), name);
+            vf.delete();
+          }
+
+          @JavascriptInterface
+          public void vlcChunk(String b64) {
+            try (java.io.FileOutputStream o = new java.io.FileOutputStream(vf, true)) {
+              o.write(android.util.Base64.decode(b64, android.util.Base64.DEFAULT));
+            } catch (Exception e) { android.util.Log.e("duroos", "vlc", e); }
+          }
+
+          @JavascriptInterface
+          public void vlcOpen(String type, String title) {
+            view(androidx.core.content.FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", vf), type, title);
+          }
+
+          @JavascriptInterface
+          public void vlcUrl(String url, String title) { view(android.net.Uri.parse(url), "audio/*", title); }
+
+          void view(android.net.Uri u, String type, String title) {
+            runOnUiThread(() -> {
+              Intent i = new Intent(Intent.ACTION_VIEW).setDataAndType(u, type)
+                .putExtra("title", title).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+              try { startActivity(i.setPackage("org.videolan.vlc")); }
+              catch (Exception e) {
+                try { startActivity(Intent.createChooser(i.setPackage(null), title)); }
+                catch (Exception x) { android.util.Log.e("duroos", "view", x); }
+              }
+            });
+          }
+            @Override
+            public void onDestroy() {
+              stopService(new Intent(this, MediaService.class));
+              me = null;
+              super.onDestroy();
+            }
+          }
+          J
+          cat > $D/MediaService.java <<'J'
+          package com.youssef.duroos;
+
+          import android.app.*;
+          import android.content.*;
+          import android.media.MediaMetadata;
+          import android.media.session.*;
+          import android.os.*;
+
+          public class MediaService extends Service {
+            static MediaService me;
+            static String title = "", by = "";
+            static boolean playing;
+            static long pos, dur;
+            MediaSession s;
+            PowerManager.WakeLock lock;
+
+            @Override
+            public void onCreate() {
+              me = this;
+              if (Build.VERSION.SDK_INT >= 26)
+                getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("play", "التشغيل", NotificationManager.IMPORTANCE_LOW));
+              lock = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "duroos:play");
+              lock.setReferenceCounted(false);
+              s = new MediaSession(this, "duroos");
+              s.setCallback(new MediaSession.Callback() {
+                @Override public void onPlay() { MainActivity.cmd("play"); }
+                @Override public void onPause() { MainActivity.cmd("pause"); }
+                @Override public void onSkipToNext() { MainActivity.cmd("next"); }
+                @Override public void onSkipToPrevious() { MainActivity.cmd("prev"); }
+                @Override public void onSeekTo(long p) { MainActivity.cmd("seek:" + p); }
+              });
+              s.setActive(true);
+            }
+
+            Notification.Action act(int icon, String name, String c) {
+              PendingIntent p = PendingIntent.getService(this, c.hashCode(),
+                new Intent(this, MediaService.class).setAction(c), PendingIntent.FLAG_IMMUTABLE);
+              return new Notification.Action.Builder(icon, name, p).build();
+            }
+
+            void show() {
+              s.setMetadata(new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, by)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, dur).build());
+              s.setPlaybackState(new PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+                  | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO)
+                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, pos, playing ? 1f : 0f).build());
+              Notification.Builder n = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, "play") : new Notification.Builder(this);
+              n.setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(title).setContentText(by)
+                .setVisibility(Notification.VISIBILITY_PUBLIC).setOnlyAlertOnce(true)
+                .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class)
+                  .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE))
+                .addAction(act(android.R.drawable.ic_media_previous, "السابق", "prev"))
+                .addAction(act(playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, "تشغيل", "toggle"))
+                .addAction(act(android.R.drawable.ic_media_next, "التالي", "next"))
+                .setStyle(new Notification.MediaStyle().setMediaSession(s.getSessionToken()).setShowActionsInCompactView(0, 1, 2));
+              startForeground(1, n.build());
+              if (playing) lock.acquire(); else if (lock.isHeld()) lock.release();
+            }
+
+            @Override
+            public int onStartCommand(Intent i, int flags, int id) {
+              show();
+              if (i != null && i.getAction() != null) MainActivity.cmd(i.getAction());
+              return START_NOT_STICKY;
+            }
+
+            @Override
+            public void onDestroy() {
+              if (lock.isHeld()) lock.release();
+              s.release();
+              me = null;
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          J
+          python3 - <<'PY'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          x = open(p, encoding='utf-8').read()
+          perms = ''.join('<uses-permission android:name="android.permission.%s"/>\n' % n for n in
+            ('FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'WAKE_LOCK', 'POST_NOTIFICATIONS'))
+          x = x.replace('<application', perms + '<application', 1)
+          x = x.replace('</application>', '<service android:name=".MediaService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>\n</application>')
+          open(p, 'w', encoding='utf-8').write(x)
+          PY
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+      - name: Build
+        run: |
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: duroos-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
